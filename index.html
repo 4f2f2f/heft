@@ -171,18 +171,21 @@ async function render() {
 function entryForm(e, i) {
   dlg.innerHTML = `<form method="dialog" id="ef">
     <h3 style="margin-top:0">${i == null ? 'Neuer Eintrag' : 'Eintrag ändern'}</h3>
-    <label>Art (frei, Vorschläge beim Tippen)<input id="f-type" list="dl-type" value="${esc(e.type)}" maxlength="40" required></label>
-    <datalist id="dl-type">${[...new Set([...S.entries.map(x => x.type), ...TYPES])].map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+    <label>Art<select id="f-type">${[...new Set([...TYPES, ...S.entries.map(x => x.type), e.type].filter(Boolean))].map(t => `<option ${t === e.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+      <option value="">Eigene Bezeichnung…</option></select></label>
+    <label id="l-own" hidden>Eigene Bezeichnung<input id="f-own" maxlength="40" placeholder="z.B. Zündkerzen"></label>
     <div class="grid2"><label>Datum<input id="f-date" type="date" value="${e.date}" required></label>
     <label>km-Stand<input id="f-km" type="number" inputmode="numeric" min="0" max="16777215" value="${e.km}" required></label></div>
     <label>Durchgeführt von<input id="f-by" value="${esc(e.by)}" maxlength="40" placeholder="Werkstatt oder Selbst"></label>
     <label>Notiz (kurz halten, jedes Zeichen kostet Platz)<input id="f-note" value="${esc(e.note)}" maxlength="80" placeholder="z.B. 5W-30, Filter neu"></label>
     <div class="btns"><button class="primary" value="ok">Speichern</button><button value="x" formnovalidate>Abbrechen</button>
     ${i == null ? '' : '<button value="del" formnovalidate style="color:var(--bad)">Löschen</button>'}</div></form>`;
+  const sel = $('f-type');
+  sel.onchange = () => { $('l-own').hidden = !!sel.value; $('f-own').required = !sel.value; if (!sel.value) $('f-own').focus(); };
   dlg.onclose = () => {
     if (dlg.returnValue === 'del') S.entries.splice(i, 1);
     else if (dlg.returnValue === 'ok') {
-      const n = {type:$('f-type').value.trim(), date:$('f-date').value || today(), km:Math.max(0, Math.min(16777215, +$('f-km').value | 0)), by:$('f-by').value.trim(), note:$('f-note').value.trim()};
+      const n = {type:($('f-type').value || $('f-own').value).trim() || TYPES[0], date:$('f-date').value || today(), km:Math.max(0, Math.min(16777215, +$('f-km').value | 0)), by:$('f-by').value.trim(), note:$('f-note').value.trim()};
       if (i == null) S.entries.push(n); else S.entries[i] = n;
     } else return;
     isSample = false; save(); render().then(nextStep);
@@ -254,7 +257,11 @@ document.addEventListener('click', async ev => {
   if (a === 'new') { S = {fin:'', name:'', ez:'', oilKm:15000, oilMo:12, huMo:24, entries:[]}; isSample = false; save(); render(); vehForm(); }
 });
 document.addEventListener('change', ev => { if (ev.target.id === 'o-txt') { opt.txt = ev.target.checked; try { localStorage.setItem(KEY + '-opt', JSON.stringify(opt)); } catch {} render(); } });
-if ('serviceWorker' in navigator && window.top === window && (location.protocol === 'https:' || location.hostname === 'localhost')) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && window.top === window && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  // A new version took over: reload once so the page shown is the new one, not the cached one.
+  if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), {once: true});
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
 if ('NDEFReader' in window) { $('nfcRead').hidden = false; $('nfcRead').onclick = readTag; }
 
 (async () => {
