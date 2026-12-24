@@ -48,13 +48,16 @@ details summary{min-height:44px;padding:10px 0;cursor:pointer;color:var(--accent
 <dialog id="dlg"></dialog>
 <div id="toast" role="status"></div>
 <script src="qrcode.js"></script>
+<script src="codec.js"></script>
 <script>
 {
 // Link base written to the card. Must be the public HTTPS address where this file is hosted (short = more room for entries).
 const BASE = (window.top === window && location.protocol === 'https:') ? location.origin + location.pathname : 'https://sh.example.org/';
 const KEY = 'serviceheft-v1';
 const TYPES = ['Sonstiges','Ölwechsel','Inspektion','HU / TÜV','AU','Bremsen','Reifen','Steuerkette / Zahnriemen','Filter','Batterie','Flüssigkeiten','Reparatur','Kupplung / Getriebe','Fahrwerk','Elektrik','Karosserie / Rost','Klima'];
-const OIL = 1, HU = 3;
+// Type is free text; these only decide which entries count as oil change / HU for the due dates.
+const isOil = t => /öl|oil/i.test(t), isHU = t => /^\s*(hu|tüv|mot)\b|hauptunters/i.test(t);
+const fixType = s => (s.entries.forEach(e => { if (typeof e.type === 'number') e.type = TYPES[e.type] || TYPES[0]; }), s);
 // Tag NDEF capacity from the NXP datasheet capability container (Table 4).
 const CHIPS = [['NTAG213', 144], ['NTAG215', 496], ['NTAG216', 872]];
 
@@ -67,19 +70,9 @@ const km = n => n.toLocaleString('de-DE') + ' km';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const addMonths = (s, m) => { const d = new Date(s + 'T12:00'); d.setMonth(d.getMonth() + m); return d.toISOString().slice(0, 10); };
 
-// ---------- Binary format v1 ----------
-// [flag u8: 0 raw, 1 deflate-raw] then payload:
-// ver u8, fin str, name str, ez day u16, oilKm u16, oilMonths u8, huMonths u8, n u8, n × (day u16, km u24, type u8, by str, note str)
-// str = len u8 + UTF-8 bytes
-function pack(s) {
-  const b = [], te = new TextEncoder();
-  const u8 = v => b.push(v & 255), u16 = v => { u8(v >> 8); u8(v); }, u24 = v => { u8(v >> 16); u16(v); };
-  const str = v => { const x = te.encode(v || '').slice(0, 255); u8(x.length); b.push(...x); };
-  u8(1); str(s.fin); str(s.name); u16(s.ez ? toDay(s.ez) : 0); u16(s.oilKm); u8(s.oilMo); u8(s.huMo);
-  const es = s.entries.slice(-255); u8(es.length);
-  es.forEach(e => { u16(toDay(e.date)); u24(e.km); u8(e.type); str(e.by); str(e.note); });
-  return new Uint8Array(b);
-}
+// ---------- Card data ----------
+// New links: codec.js (v2, starts with '*'). Old v1 links (base64url, type as list index) are still read:
+// [flag u8: 0 raw, 1 deflate-raw] ver u8, fin str, name str, ez day u16, oilKm u16, oilMonths u8, huMonths u8, n u8, n × (day u16, km u24, type u8, by str, note str)
 function unpack(a) {
   let i = 0; const td = new TextDecoder();
   const u8 = () => a[i++], u16 = () => (u8() << 8) | u8(), u24 = () => (u8() << 16) | u16();
@@ -92,17 +85,12 @@ function unpack(a) {
   return s;
 }
 async function pipe(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); }
-const b64 = a => btoa(String.fromCharCode(...a)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
-async function encode(s) {
-  const raw = pack(s);
-  let z = null; try { z = await pipe(raw, new CompressionStream('deflate-raw')); } catch {}
-  const best = z && z.length < raw.length ? [1, z] : [0, raw];
-  return b64(new Uint8Array([best[0], ...best[1]]));
-}
+async function encode(s) { return SHC.encode(s); }
 async function decode(h) {
+  if (SHC.is(h)) return SHC.decode(h);
   const a = unb64(h), body = a.slice(1);
-  return unpack(a[0] === 1 ? await pipe(body, new DecompressionStream('deflate-raw')) : body);
+  return fixType(unpack(a[0] === 1 ? await pipe(body, new DecompressionStream('deflate-raw')) : body));
 }
 // Bytes on the tag: NDEF TLV around short/long records with a 1-byte type ('U' or 'T').
 const ub = s => new TextEncoder().encode(s).length;
@@ -116,7 +104,7 @@ function plainText(u, cap) {
   let t = ['SERVICEHEFT ' + S.name, (S.fin ? 'FIN ' + S.fin + ' ' : '') + 'EZ ' + (S.ez ? S.ez.slice(5, 7) + '/' + S.ez.slice(0, 4) : '-'), '---'].join('\n');
   if (tagBytes(u, t) > cap) return '';
   for (const e of sorted()) {
-    const n = t + '\n' + [d(e.date), e.km, TYPES[e.type] || TYPES[0], e.note].filter(Boolean).join(' ');
+    const n = t + '\n' + [d(e.date), e.km, e.type, e.note].filter(Boolean).join(' ');
     if (tagBytes(u, n) > cap) break; t = n;
   }
   return t;
@@ -124,11 +112,11 @@ function plainText(u, cap) {
 
 // ---------- State ----------
 const sample = () => ({fin:'', name:'Beispiel-Kastenwagen 4x4', ez:'2014-06-01', oilKm:15000, oilMo:12, huMo:24, entries:[
-  {date:'2024-05-14', km:186400, type:HU, by:'TÜV Süd', note:'ohne Mängel'},
-  {date:'2025-03-02', km:192150, type:OIL, by:'Selbst', note:'5W-30 MB 229.51, 11 l, Filter neu'},
-  {date:'2025-03-02', km:192150, type:8, by:'Selbst', note:'Luft- und Kraftstofffilter'},
-  {date:'2025-09-20', km:199800, type:5, by:'Werkstatt Huber', note:'Beläge + Scheiben VA'},
-  {date:'2026-04-11', km:205300, type:6, by:'Selbst', note:'AT 265/75R16 montiert'}]});
+  {date:'2024-05-14', km:186400, type:'HU', by:'TÜV Süd', note:'ohne Mängel'},
+  {date:'2025-03-02', km:192150, type:'Ölwechsel', by:'Selbst', note:'5W-30 MB 229.51, 11 l, Filter neu'},
+  {date:'2025-03-02', km:192150, type:'Filter', by:'Selbst', note:'Luft- und Kraftstofffilter'},
+  {date:'2025-09-20', km:199800, type:'Bremsen', by:'Werkstatt Huber', note:'Beläge + Scheiben VA'},
+  {date:'2026-04-11', km:205300, type:'Reifen', by:'Selbst', note:'AT 265/75R16 montiert'}]});
 let S, url = '', txt = '', isSample = false;
 let opt = {txt:false}; try { opt = {...opt, ...JSON.parse(localStorage.getItem(KEY + '-opt'))}; } catch {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
@@ -137,9 +125,9 @@ function toast(m) { const t = $('toast'); t.textContent = m; t.classList.add('sh
 
 const sorted = () => S.entries.map((e, i) => ({...e, i})).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : b.km - a.km);
 const curKm = () => Math.max(0, ...S.entries.map(e => e.km));
-const last = t => sorted().find(e => e.type === t);
+const last = f => sorted().find(e => f(e.type));
 function dues() {
-  const r = [], t = today(), k = curKm(), o = last(OIL), h = last(HU);
+  const r = [], t = today(), k = curKm(), o = last(isOil), h = last(isHU);
   if (o) {
     const dk = o.km + S.oilKm, dd = addMonths(o.date, S.oilMo), left = dk - k;
     r.push([left < 0 || dd < t ? 'bad' : left < 1500 ? 'warn' : '', `Ölwechsel fällig bei ${km(dk)} oder am ${fmt(dd)}`, left < 0 ? `${km(-left)} überzogen` : dd < t ? 'Datum überschritten' : `noch ${km(left)}`]);
@@ -173,7 +161,7 @@ async function render() {
       <button data-a="copy">Link kopieren</button>${txt ? '<button data-a="copytxt">Klartext kopieren</button>' : ''}<button data-a="qr">QR-Code</button></div>
     ${'NDEFReader' in window ? '' : `<p class="muted small">Schreiben direkt im Browser geht nur mit Chrome auf Android und wenn diese Seite selbst gehostet ist. Auf dem iPhone: Link kopieren und mit einer NFC-App (z.B. NFC Tools) als URL auf die Karte schreiben${txt ? ', danach als zweiten Datensatz den Klartext' : ''}.</p>`}
     <h3>Historie</h3>
-    <ul class="hist">${sorted().map(e => `<li><div><b>${esc(TYPES[e.type] || TYPES[0])}</b>${e.note ? ' · ' + esc(e.note) : ''}<br>
+    <ul class="hist">${sorted().map(e => `<li><div><b>${esc(e.type || '–')}</b>${e.note ? ' · ' + esc(e.note) : ''}<br>
       <span class="t">${fmt(e.date)} · ${km(e.km)}${e.by ? ' · ' + esc(e.by) : ''}</span></div><button class="link" data-a="edit" data-i="${e.i}">Ändern</button></li>`).join('') || '<li class="muted">Noch keine Einträge.</li>'}</ul>
     <details><summary>Was auf der Karte steht</summary><p class="small muted">Dieser Link, keine Datenbank. Wer die Karte ans Handy hält, öffnet ihn und sieht alles.</p><code>${esc(url)}</code>
       ${txt ? `<p class="small muted">Dahinter als Text:</p><pre class="small" style="white-space:pre-wrap">${esc(txt)}</pre>` : ''}</details>
@@ -183,7 +171,8 @@ async function render() {
 function entryForm(e, i) {
   dlg.innerHTML = `<form method="dialog" id="ef">
     <h3 style="margin-top:0">${i == null ? 'Neuer Eintrag' : 'Eintrag ändern'}</h3>
-    <label>Art<select id="f-type">${TYPES.map((t, k) => `<option value="${k}" ${k === e.type ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+    <label>Art (frei, Vorschläge beim Tippen)<input id="f-type" list="dl-type" value="${esc(e.type)}" maxlength="40" required></label>
+    <datalist id="dl-type">${[...new Set([...S.entries.map(x => x.type), ...TYPES])].map(t => `<option value="${esc(t)}">`).join('')}</datalist>
     <div class="grid2"><label>Datum<input id="f-date" type="date" value="${e.date}" required></label>
     <label>km-Stand<input id="f-km" type="number" inputmode="numeric" min="0" max="16777215" value="${e.km}" required></label></div>
     <label>Durchgeführt von<input id="f-by" value="${esc(e.by)}" maxlength="40" placeholder="Werkstatt oder Selbst"></label>
@@ -193,7 +182,7 @@ function entryForm(e, i) {
   dlg.onclose = () => {
     if (dlg.returnValue === 'del') S.entries.splice(i, 1);
     else if (dlg.returnValue === 'ok') {
-      const n = {type:+$('f-type').value, date:$('f-date').value || today(), km:Math.max(0, Math.min(16777215, +$('f-km').value | 0)), by:$('f-by').value.trim(), note:$('f-note').value.trim()};
+      const n = {type:$('f-type').value.trim(), date:$('f-date').value || today(), km:Math.max(0, Math.min(16777215, +$('f-km').value | 0)), by:$('f-by').value.trim(), note:$('f-note').value.trim()};
       if (i == null) S.entries.push(n); else S.entries[i] = n;
     } else return;
     isSample = false; save(); render().then(nextStep);
@@ -250,7 +239,7 @@ async function readTag() {
 document.addEventListener('click', async ev => {
   const b = ev.target.closest('button[data-a]'); if (!b) return;
   const a = b.dataset.a;
-  if (a === 'add') { const l = sorted()[0]; entryForm({type:OIL, date:today(), km:curKm(), by:l?.by || '', note:''}); }
+  if (a === 'add') { const l = sorted()[0]; entryForm({type:'Ölwechsel', date:today(), km:curKm(), by:l?.by || '', note:''}); }
   if (a === 'edit') entryForm(S.entries[+b.dataset.i], +b.dataset.i);
   if (a === 'veh') vehForm();
   if (a === 'write') writeTag();
@@ -271,12 +260,13 @@ if ('NDEFReader' in window) { $('nfcRead').hidden = false; $('nfcRead').onclick 
 (async () => {
   const h = location.hash.slice(1);
   if (h.length > 4) { try { S = await decode(h); } catch { toast('Link-Daten nicht lesbar'); } }
-  if (!S) { try { S = JSON.parse(localStorage.getItem(KEY)); } catch {} }
+  if (!S) { try { S = JSON.parse(localStorage.getItem(KEY)); if (S) fixType(S); } catch {} }
   if (!S) { S = sample(); isSample = true; }
   render();
 })();
 // Self-check: format round-trips.
-encode(sample()).then(decode).then(x => console.assert(JSON.stringify(x) === JSON.stringify(sample()), 'pack/unpack mismatch'));
+{ const a = sample(), b = SHC.decode(SHC.encode(a)), k = e => [e.date, e.km, e.type, e.by, e.note].join('|');
+  console.assert(b.name === a.name && a.entries.map(k).sort().join() === b.entries.map(k).sort().join(), 'codec round-trip mismatch'); }
 }
 </script>
 </body>
