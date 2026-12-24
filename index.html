@@ -121,7 +121,7 @@ let S, url = '', txt = '', isSample = false;
 let opt = {txt:false}; try { opt = {...opt, ...JSON.parse(localStorage.getItem(KEY + '-opt'))}; } catch {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {} };
 const $ = id => document.getElementById(id), dlg = $('dlg');
-function toast(m) { const t = $('toast'); t.textContent = m; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2500); }
+function toast(m) { const t = $('toast'); (dlg.open ? dlg : document.body).append(t); // a modal dialog sits above everything else t.textContent = m; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2500); }
 
 const sorted = () => S.entries.map((e, i) => ({...e, i})).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : b.km - a.km);
 const curKm = () => Math.max(0, ...S.entries.map(e => e.km));
@@ -246,8 +246,8 @@ document.addEventListener('click', async ev => {
   if (a === 'edit') entryForm(S.entries[+b.dataset.i], +b.dataset.i);
   if (a === 'veh') vehForm();
   if (a === 'write') writeTag();
-  if (a === 'copy') { try { await navigator.clipboard.writeText(url); toast('Link kopiert'); } catch { toast('Kopieren nicht erlaubt: Link unter „Was auf der Karte steht“'); } }
-  if (a === 'copytxt') { try { await navigator.clipboard.writeText(txt); toast('Klartext kopiert'); } catch { toast('Kopieren nicht erlaubt'); } }
+  if (a === 'copy') { try { await navigator.clipboard.writeText(url); if (dlg.open) dlg.close(); toast('Link kopiert'); } catch { toast('Kopieren nicht erlaubt: Link unter „Was auf der Karte steht“'); } }
+  if (a === 'copytxt') { try { await navigator.clipboard.writeText(txt); if (dlg.open) dlg.close(); toast('Klartext kopiert'); } catch { toast('Kopieren nicht erlaubt'); } }
   if (a === 'qr') {
     const q = qrcode(0, 'L'); q.addData(url); q.make();
     dlg.innerHTML = `<form method="dialog"><h3 style="margin-top:0">QR-Code</h3><div id="qr">${q.createSvgTag({cellSize:3, margin:2, scalable:true})}</div>
